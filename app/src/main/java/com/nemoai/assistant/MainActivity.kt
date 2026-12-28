@@ -1246,4 +1246,6 @@ private suspend fun queryOpenAi(apiKey: String, prompt: String, aiName: String, 
                 else obj.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
             }
         } catch (e: Exception) {
-            "Network error: ${e.localizedMessage ?: "Failed"
+            "Network error: ${e.localizedMessage ?: "Failed"}"
+        }
+    }
