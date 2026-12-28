@@ -27,9 +27,10 @@ class WakeWordService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val aiName = getSharedPreferences("nemo", 0).getString("ai_name", "Nimo") ?: "Nimo"
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL)
-            .setContentTitle("${getSharedPreferences("nemo", 0).getString("ai_name", "Nimo")} wake word is active")
-            .setContentText("Say “${getSharedPreferences("nemo", 0).getString("ai_name", "Nimo")}" to wake your assistant. Experimental.")
+            .setContentTitle("$aiName wake word is active")
+            .setContentText("Say '$aiName' to wake your assistant. Experimental.")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
