@@ -2,17 +2,14 @@ package com.nemoai.assistant
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlarmManager
 import android.bluetooth.BluetoothAdapter
 import android.content.*
 import android.content.pm.PackageManager
 import android.media.AudioManager
-import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.AlarmClock
-import android.provider.ContactsContract
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -23,13 +20,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -40,8 +37,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -97,7 +94,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
             val selected = if (enabled) femaleNamed ?: candidates.firstOrNull() else candidates.firstOrNull()
             if (selected != null) engine.voice = selected else engine.language = Locale("ur", "PK")
-            // A slightly softer, gentler delivery; the actual gender/accent depends on installed TTS voices.
             engine.setSpeechRate(if (enabled) 0.94f else 1.0f)
             engine.setPitch(if (enabled) 1.08f else 1.0f)
         }.onFailure { engine.language = Locale("ur", "PK") }
@@ -146,6 +142,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun prefsBooleanOffline(): Boolean = getSharedPreferences("nemo", 0).getBoolean("offline_only", true)
 
     private fun handleCommand(raw: String) {
+        val prefs = getSharedPreferences("nemo", 0)
+        val savedNote = extractAndSavePersonalMemory(prefs, raw)
         val command = raw.lowercase(Locale.ROOT)
         when {
             command.contains("alarm") || command.contains("الارم") -> {
@@ -181,7 +179,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 val number = Regex("""\+?\d{10,13}""").find(command)?.value
                 if (number != null) {
                     val digits = number.filter { it.isDigit() }
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")))
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me")))
                     speak("واٹس ایپ چیٹ کھول دی ہے، میسج بھیجنے سے پہلے تصدیق کر لیں")
                 } else speak("براہ کرم نمبر بھی بتائیں یا کانٹیکٹ منتخب کریں")
             }
@@ -197,10 +195,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 if (number != null) startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$number")))
                 else speak("SMS کے لیے نمبر بتائیں")
             }
-            command.contains("youtube") -> {
-                openApp("com.google.android.youtube")
-            }
+            command.contains("youtube") -> openApp("com.google.android.youtube")
             command.contains("calculator") || command.contains("کیلکولیٹر") -> openApp("com.google.android.calculator")
+            isMemoryRecallQuery(command) -> {
+                val memories = loadMemories(prefs)
+                if (memories.isEmpty()) speak("ابھی تک آپ نے مجھے اپنی کوئی پسند یا ناپسند نہیں بتائی۔")
+                else speak("مجھے آپ کے بارے میں یہ باتیں یاد ہیں: " + memories.takeLast(6).joinToString("، "))
+            }
+            savedNote != null -> speak("جی بالکل! میں نے یاد رکھ لیا ہے کہ $savedNote")
             else -> speak("میں نے آپ کا حکم سنا ہے۔ مزید ذہین جواب کے لیے AI API key سیٹنگ میں شامل کریں۔")
         }
     }
@@ -242,7 +244,6 @@ private fun NemoApp(
     setFemaleVoicePreference: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as Activity
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("nemo", 0) }
     var prompt by remember { mutableStateOf("") }
@@ -256,8 +257,9 @@ private fun NemoApp(
     var offlineOnly by remember { mutableStateOf(prefs.getBoolean("offline_only", true)) }
     var femaleVoicePreferred by remember { mutableStateOf(prefs.getBoolean("female_voice_preferred", true)) }
     var wakeOnLaunch by remember { mutableStateOf(prefs.getBoolean("wake_on_launch", false)) }
-    var voiceProfileReady by remember { mutableStateOf(prefs.getBoolean("voice_profile_ready", false)) }
     var torchOn by remember { mutableStateOf(false) }
+    var memories by remember { mutableStateOf(loadMemories(prefs)) }
+    var newMemoryInput by remember { mutableStateOf("") }
     var history by remember { mutableStateOf(listOf("${prefs.getString("ai_name", "Nimo") ?: "Nimo"}: السلام علیکم!")) }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         if (result[Manifest.permission.RECORD_AUDIO] == true) speak("مائیکروفون کی اجازت مل گئی")
@@ -269,8 +271,8 @@ private fun NemoApp(
     )) {
         Scaffold(containerColor = Color(0xFF090719), topBar = {
             TopAppBar(
-                title = { Column { Text("NEMO AI", fontWeight = FontWeight.Black, letterSpacing = 3.sp); Text("Your personal voice assistant", fontSize = 11.sp, color = Color.LightGray) } },
-                actions = { IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Settings", tint = Color.White) } },
+                title = { Column { Text("NEMO AI", fontWeight = FontWeight.Black, letterSpacing = 3.sp); Text("Memories saved: ${memories.size}", fontSize = 11.sp, color = Color(0xFFB8A8F0)) } },
+                actions = { IconButton(onClick = { memories = loadMemories(prefs); showSettings = true }) { Icon(Icons.Default.Settings, "Settings", tint = Color.White) } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF171326), titleContentColor = Color.White)
             )
         }) { padding ->
@@ -287,12 +289,37 @@ private fun NemoApp(
                             }
                             Spacer(Modifier.height(12.dp))
                             Text("Hello, I'm $aiName", color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.ExtraBold)
-                            Text("اردو، رومن اردو اور انگلش میں بات کریں", color = Color.LightGray, fontSize = 13.sp)
+                            Text("میں آپ کی پسند، ناپسند اور ہر بات یاد رکھتا ہوں", color = Color.LightGray, fontSize = 13.sp)
                             Spacer(Modifier.height(16.dp))
                             Button(onClick = {
                                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                                     permissions.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
-                                } else listen { heard -> prompt = heard; command(heard); history = history + "You: $heard" }
+                                } else listen { heard ->
+                                    prompt = heard
+                                    history = history + "You: $heard"
+                                    val savedNote = extractAndSavePersonalMemory(prefs, heard)
+                                    memories = loadMemories(prefs)
+                                    userName = prefs.getString("user_name", userName) ?: userName
+                                    if (looksLikeDeviceCommand(heard)) {
+                                        command(heard)
+                                        answer = "آپ کا حکم پراسیس کیا جا رہا ہے۔"
+                                    } else if (apiKey.isNotBlank()) {
+                                        busy = true
+                                        scope.launch {
+                                            answer = askAI(apiKey, heard, aiName, userName, memories)
+                                            history = history + "$aiName: $answer"
+                                            speak(answer)
+                                            busy = false
+                                        }
+                                    } else {
+                                        command(heard)
+                                        answer = if (savedNote != null) "یاد رکھ لیا: $savedNote"
+                                        else if (isMemoryRecallQuery(heard.lowercase(Locale.ROOT))) {
+                                            if (memories.isEmpty()) "ابھی تک کوئی خاص پسند یا ناپسند محفوظ نہیں ہے۔"
+                                            else "مجھے یہ باتیں یاد ہیں:\n• " + memories.joinToString("\n• ")
+                                        } else "حکم موصول ہوا۔ مکمل ذہین گفتگو کے لیے Settings میں API key شامل کریں۔"
+                                    }
+                                }
                             }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Default.Mic, null); Spacer(Modifier.width(8.dp)); Text("TAP TO TALK")
                             }
@@ -321,14 +348,14 @@ private fun NemoApp(
                         Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                             QuickButton("Torch", Icons.Default.FlashlightOn, Modifier.weight(1f)) {
                                 runCatching {
-                                    val cm = context.getSystemService(android.content.Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+                                    val cm = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
                                     val id = cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
                                     if (id != null) { torchOn = !torchOn; cm.setTorchMode(id, torchOn) }
                                 }.onFailure { Toast.makeText(context, "Flashlight unavailable", Toast.LENGTH_SHORT).show() }
                             }
                             QuickButton("Brightness", Icons.Default.Brightness6, Modifier.weight(1f)) { context.startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS)) }
                             QuickButton("Volume", Icons.Default.VolumeUp, Modifier.weight(1f)) {
-                                val am = context.getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager
+                                val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
                             }
                         }
@@ -337,23 +364,40 @@ private fun NemoApp(
                 item { Text("ASK $aiName", color = Color.White, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp) }
                 item {
                     OutlinedTextField(value = prompt, onValueChange = { prompt = it }, modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("مثلاً: مجھے موسم بتاؤ یا صبح 6 بجے الارم لگاؤ") },
+                        placeholder = { Text("مثلاً: مجھے چائے پسند ہے، یا میری پسند بتاؤ") },
                         colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White, focusedBorderColor = Color(0xFF9C82E8), unfocusedBorderColor = Color.Gray))
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = {
                         val q = prompt.trim()
                         if (q.isNotEmpty()) {
                             history = history + "You: $q"
-                            if (looksLikeDeviceCommand(q)) { command(q); answer = "آپ کا حکم پراسیس کیا جا رہا ہے۔" }
-                            else if (apiKey.isNotBlank()) {
+                            val savedNote = extractAndSavePersonalMemory(prefs, q)
+                            memories = loadMemories(prefs)
+                            userName = prefs.getString("user_name", userName) ?: userName
+                            if (looksLikeDeviceCommand(q)) {
+                                command(q)
+                                answer = "آپ کا حکم پراسیس کیا جا رہا ہے۔"
+                            } else if (apiKey.isNotBlank()) {
                                 busy = true
                                 scope.launch {
-                                    answer = askAI(apiKey, q, aiName, userName)
+                                    answer = askAI(apiKey, q, aiName, userName, memories)
                                     history = history + "$aiName: $answer"
                                     speak(answer)
                                     busy = false
                                 }
-                            } else { answer = "AI چیٹ کے لیے Settings میں اپنی OpenAI API key شامل کریں۔ فون کے مقامی کمانڈز بغیر API key کے بھی چلتے ہیں۔"; speak(answer) }
+                            } else if (isMemoryRecallQuery(q.lowercase(Locale.ROOT))) {
+                                answer = if (memories.isEmpty()) "ابھی تک آپ نے مجھے اپنی کوئی پسند یا ناپسند نہیں بتائی۔"
+                                else "مجھے آپ کے بارے میں یہ باتیں یاد ہیں:\n• " + memories.joinToString("\n• ")
+                                history = history + "$aiName: $answer"
+                                speak(answer)
+                            } else if (savedNote != null) {
+                                answer = "جی بالکل! میں نے یہ بات ہمیشہ کے لیے یاد رکھ لی ہے:\n\"$savedNote\""
+                                history = history + "$aiName: $answer"
+                                speak("جی بالکل! میں نے یہ بات یاد رکھ لی ہے")
+                            } else {
+                                answer = "AI چیٹ کے لیے Settings میں اپنی OpenAI API key شامل کریں۔ آپ کی پسند، ناپسند اور فون کے کمانڈز بغیر انٹرنیٹ بھی کام کرتے ہیں۔"
+                                speak(answer)
+                            }
                         }
                     }, modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                         if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Send, null)
@@ -372,9 +416,6 @@ private fun NemoApp(
                 items(history.takeLast(8).reversed()) { line ->
                     Text(line, color = Color.LightGray, modifier = Modifier.fillMaxWidth().background(Color(0xFF171326), RoundedCornerShape(12.dp)).padding(12.dp), fontSize = 13.sp)
                 }
-                item {
-                    Text("Privacy: microphone wake mode stays active only while its foreground notification is running. Android may stop it due to battery or system restrictions.", color = Color.Gray, fontSize = 11.sp)
-                }
             }
         }
 
@@ -392,71 +433,76 @@ private fun NemoApp(
                         IconButton(onClick = { showSettings = false }) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
                         Column(Modifier.weight(1f)) {
                             Text("NEMO AI", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
-                            Text("Personal control center", color = Color(0xFFB8A8F0), fontSize = 11.sp)
+                            Text("Personal control & memory center", color = Color(0xFFB8A8F0), fontSize = 11.sp)
                         }
                         Icon(Icons.Default.Settings, null, tint = Color(0xFFB58CFF), modifier = Modifier.size(26.dp))
                     }
-                    Spacer(Modifier.height(14.dp))
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(24.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color.Transparent)
-                    ) {
-                        Box(Modifier.background(Brush.horizontalGradient(listOf(Color(0xFF5124A8), Color(0xFF182D78)))).padding(18.dp)) {
-                            Column {
-                                Text("YOUR ASSISTANT, YOUR RULES", color = Color.White, fontSize = 11.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
-                                Spacer(Modifier.height(5.dp))
-                                Text("Personalize Nemo", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                                Text("Names, voice, privacy and AI connection", color = Color(0xFFE2DAFF), fontSize = 12.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        SettingsSection("PERSONAL MEMORY (یادداشت)", "ایپ کو اس موبائل کے مالک کی پسند و ناپسند سکھائیں", Icons.Default.Psychology) {
+                            Text("بات چیت کے دوران AI خود بخود آپ کی پسند، ناپسند اور عادات یہاں محفوظ کرتا رہتا ہے۔ آپ یہاں سے خود بھی شامل یا حذف کر سکتے ہیں:", color = Color(0xFFC9C2DC), fontSize = 11.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = newMemoryInput,
+                                    onValueChange = { newMemoryInput = it },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    placeholder = { Text("مثلاً: مجھے بریانی پسند ہے") }
+                                )
+                                Button(onClick = {
+                                    val item = newMemoryInput.trim()
+                                    if (item.isNotEmpty()) {
+                                        addMemoryItem(prefs, item)
+                                        memories = loadMemories(prefs)
+                                        newMemoryInput = ""
+                                    }
+                                }) { Text("Add") }
+                            }
+                            if (memories.isEmpty()) {
+                                Text("ابھی کوئی یادداشت محفوظ نہیں ہے۔", color = Color(0xFF8E86A7), fontSize = 11.sp)
+                            } else {
+                                memories.forEach { mem ->
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth().background(Color(0xFF231C42), RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("• $mem", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = {
+                                            removeMemoryItem(prefs, mem)
+                                            memories = loadMemories(prefs)
+                                        }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Default.Delete, "Delete", tint = Color(0xFFFF8A8A), modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                                OutlinedButton(onClick = {
+                                    prefs.edit().remove("user_memories_json").apply()
+                                    memories = emptyList()
+                                }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("CLEAR ALL MEMORIES (تمام یادداشت مٹائیں)", fontSize = 11.sp)
+                                }
                             }
                         }
-                    }
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         SettingsSection("PERSONALIZATION", "Set how Nemo talks to you", Icons.Default.Person) {
                             SettingsFieldLabel("AI NAME / WAKE WORD")
                             OutlinedTextField(value = aiName, onValueChange = { aiName = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Nimo, Jarvis...") })
                             SettingsFieldLabel("YOUR NAME")
                             OutlinedTextField(value = userName, onValueChange = { userName = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Sadaqat Ali Qadri") })
-                            Text("Nemo will use this name naturally when replying.", color = Color(0xFFAAA2C5), fontSize = 11.sp)
                         }
                         SettingsSection("VOICE & WAKE", "Pakistani Urdu voice and listening preferences", Icons.Default.Mic) {
-                            SettingsSwitchRow("Pakistani female voice (preferred)", "Prefers a soft feminine Urdu voice if your phone's installed Text-to-Speech engine provides one. Voice availability varies by device.", femaleVoicePreferred) { femaleVoicePreferred = it }
+                            SettingsSwitchRow("Pakistani female voice (preferred)", "Prefers a soft feminine Urdu voice if available on this phone.", femaleVoicePreferred) { femaleVoicePreferred = it }
                             OutlinedButton(onClick = { speak("السلام علیکم ${userName.ifBlank { "صاحب" }}! جی بتائیے، میں آپ کی کیا مدد کر سکتی ہوں؟") }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Default.VolumeUp, null); Spacer(Modifier.width(8.dp)); Text("TEST NEMO'S VOICE")
                             }
                             HorizontalDivider(color = Color(0xFF393052))
-                            SettingsSwitchRow("Prefer offline speech", "Uses on-device recognition only when the phone's speech service supports it.", offlineOnly) { offlineOnly = it }
+                            SettingsSwitchRow("Prefer offline speech", "Uses on-device speech recognition when supported.", offlineOnly) { offlineOnly = it }
                             HorizontalDivider(color = Color(0xFF393052))
                             SettingsSwitchRow("Start wake listener on launch", "Android may limit background microphone access.", wakeOnLaunch) { wakeOnLaunch = it }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Wake phrase", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                    Text("Currently: ${aiName.ifBlank { "Nimo" }}", color = Color(0xFFBBAAFF), fontSize = 12.sp)
-                                }
-                                Icon(Icons.Default.RecordVoiceOver, null, tint = Color(0xFF9B7BFF))
-                            }
-                        }
-                        SettingsSection("OWNER VOICE SECURITY", "Offline speaker verification", Icons.Default.Security) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Lock, null, tint = Color(0xFFFFC66D), modifier = Modifier.size(28.dp))
-                                Spacer(Modifier.width(10.dp))
-                                Column {
-                                    Text("Owner-only voice unlock", color = Color.White, fontWeight = FontWeight.Bold)
-                                    Text("Not yet active in this build", color = Color(0xFFFFC66D), fontSize = 12.sp)
-                                }
-                            }
-                            Text("This project currently detects the wake phrase; it does not yet verify the speaker's identity. Do not rely on it as a security lock. A tested on-device speaker-verification model and model files are still required.", color = Color(0xFFC9C2DC), fontSize = 11.sp)
-                            Text("Your voice data is not uploaded by this prototype.", color = Color(0xFF83E6C2), fontSize = 11.sp)
                         }
                         SettingsSection("AI CONNECTION", "Optional advanced cloud chat", Icons.Default.AutoAwesome) {
                             SettingsFieldLabel("OPENAI API KEY")
                             OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), placeholder = { Text("Paste your API key") })
-                            Text("Cloud AI requires internet and your own API key. Device shortcuts work without it.", color = Color(0xFFAAA2C5), fontSize = 11.sp)
-                        }
-                        SettingsSection("APP, PERMISSIONS & PRIVACY", "About this installation", Icons.Default.Shield) {
-                            Text("Microphone permission is needed for voice features. The wake listener shows an ongoing Android notification. Calls and messages open the phone's confirmation screen.", color = Color(0xFFC9C2DC), fontSize = 11.sp)
-                            Text("Android 8.0+ • Universal Android project target", color = Color(0xFFBBAAFF), fontSize = 11.sp)
-                            Text("Developer: Sadaqat Ali Qadri", color = Color(0xFF8E86A7), fontSize = 9.sp)
+                            Text("Cloud AI uses your saved memories automatically to give personalized replies.", color = Color(0xFFAAA2C5), fontSize = 11.sp)
                         }
                     }
                     Spacer(Modifier.height(10.dp))
@@ -531,19 +577,101 @@ private fun QuickButton(label: String, icon: androidx.compose.ui.graphics.vector
     }
 }
 
+private fun loadMemories(prefs: SharedPreferences): List<String> {
+    val raw = prefs.getString("user_memories_json", "[]") ?: "[]"
+    return runCatching {
+        val arr = JSONArray(raw)
+        List(arr.length()) { idx -> arr.getString(idx) }.filter { it.isNotBlank() }
+    }.getOrDefault(emptyList())
+}
+
+private fun addMemoryItem(prefs: SharedPreferences, item: String) {
+    val clean = item.trim()
+    if (clean.isBlank()) return
+    val current = loadMemories(prefs).toMutableList()
+    if (current.none { it.equals(clean, ignoreCase = true) }) {
+        current.add(clean)
+        val trimmed = if (current.size > 60) current.takeLast(60) else current
+        val arr = JSONArray()
+        trimmed.forEach { arr.put(it) }
+        prefs.edit().putString("user_memories_json", arr.toString()).apply()
+    }
+}
+
+private fun removeMemoryItem(prefs: SharedPreferences, item: String) {
+    val current = loadMemories(prefs).filterNot { it == item }
+    val arr = JSONArray()
+    current.forEach { arr.put(it) }
+    prefs.edit().putString("user_memories_json", arr.toString()).apply()
+}
+
+private fun isMemoryRecallQuery(lower: String): Boolean {
+    val patterns = listOf(
+        "یاد ہے", "یادداشت", "میری پسند", "میری ناپسند", "میرے بارے میں",
+        "meri pasand", "meri napasand", "mere bare mein", "kya yaad hai",
+        "what do you know about me", "my likes", "my dislikes", "remember about me"
+    )
+    return patterns.any { lower.contains(it) }
+}
+
+private fun extractAndSavePersonalMemory(prefs: SharedPreferences, raw: String): String? {
+    val text = raw.trim()
+    if (text.length < 4 || text.endsWith("?") || text.endsWith("؟")) return null
+    val lower = text.lowercase(Locale.ROOT)
+    if (isMemoryRecallQuery(lower)) return null
+
+    // Automatically update user's name if stated
+    val nameMatch = Regex("""(?:میرا نام|mera naam|my name is)\s+([a-zA-Z\u0600-\u06FF\s]{2,28})""", RegexOption.IGNORE_CASE).find(text)
+    if (nameMatch != null) {
+        val detectedName = nameMatch.groupValues[1].replace(Regex("""(ہے|hai|is)$""", RegexOption.IGNORE_CASE), "").trim()
+        if (detectedName.length in 2..25) {
+            prefs.edit().putString("user_name", detectedName).apply()
+        }
+    }
+
+    val personalTriggers = listOf(
+        "پسند", "ناپسند", "اچھا لگتا", "اچھی لگتی", "اچھے لگتے", "برا لگتا", "بری لگتی",
+        "نفرت", "شوق", "عادت", "میرا نام", "میرا کام", "میرا پیشہ", "میری عمر", "میں رہتا", "میں رہتی",
+        "یاد رکھنا", "یاد رکھو", "یاد رکھیں",
+        "pasand", "napasand", "acha lagta", "achi lagti", "bura lagta", "nafrat", "shauq", "aadat",
+        "mera naam", "mera kaam", "yaad rakhna", "yaad rakho",
+        "i like", "i love", "i hate", "i dislike", "my favorite", "my favourite", "remember that", "my name is", "i am a ", "i work as"
+    )
+
+    return if (personalTriggers.any { lower.contains(it) }) {
+        addMemoryItem(prefs, text)
+        text
+    } else null
+}
+
 private fun looksLikeDeviceCommand(q: String): Boolean {
     val s = q.lowercase()
     return listOf("alarm", "الارم", "wifi", "وائی فائی", "bluetooth", "بلوٹوتھ", "call", "کال", "whatsapp", "واٹس ایپ", "sms", "میسج", "youtube", "calculator", "flashlight", "ٹارچ").any { s.contains(it) }
 }
 
-private suspend fun askAI(apiKey: String, prompt: String, aiName: String, userName: String): String = withContext(Dispatchers.IO) {
+private suspend fun askAI(apiKey: String, prompt: String, aiName: String, userName: String, memories: List<String>): String = withContext(Dispatchers.IO) {
     try {
         val client = OkHttpClient.Builder().callTimeout(35, TimeUnit.SECONDS).build()
-        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", "You are $aiName, a helpful Urdu and English personal assistant. The mobile user's name is ${userName.ifBlank { "not provided" }}. Address the user naturally by this name when appropriate, without overusing it. Reply in the user's language. Never claim to have performed a phone action unless the Android app actually did it."))
+        val memoryBlock = if (memories.isEmpty()) {
+            "No personal likes/dislikes saved yet."
+        } else {
+            "Saved facts, likes, dislikes & habits of this phone's user:\n- " + memories.joinToString("\n- ")
+        }
+        val systemPrompt = """
+            You are $aiName, a warm, intelligent Urdu and English personal voice assistant.
+            The mobile owner's name is ${userName.ifBlank { "not provided" }}.
+            $memoryBlock
+            Always remember and naturally apply the user's saved likes, dislikes, habits, and personal details when answering or giving suggestions.
+            Reply in the user's language (Urdu, Roman Urdu, or English). Keep responses clear and natural for voice reading.
+            Never claim to have performed a phone action unless the Android app actually did it.
+        """.trimIndent()
+
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
             .put(JSONObject().put("role", "user").put("content", prompt))
         val body = JSONObject().put("model", "gpt-4o-mini").put("messages", messages).toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder().url("https://api.openai.com/v1/chat/completions")
+        val request = Request.Builder().url("https://openai.com")
             .header("Authorization", "Bearer $apiKey").post(body).build()
         client.newCall(request).execute().use { response ->
             val data = JSONObject(response.body?.string().orEmpty())
