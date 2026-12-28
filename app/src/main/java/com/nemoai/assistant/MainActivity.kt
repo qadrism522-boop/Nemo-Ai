@@ -308,6 +308,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val prefs = getSharedPreferences("nemo", 0)
         val savedMem = detectAndSaveMemory(prefs, raw)
         val cmd = raw.lowercase(Locale.ROOT)
+
+        SmartAutomation.handleCommand(this, raw)?.let { return it }
+
         return when {
             cmd.contains("briefing") || cmd.contains("status") || cmd.contains("report") -> {
                 val time = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
@@ -411,32 +414,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
                 "Requesting Bluetooth enable."
             }
-            cmd.contains("whatsapp") -> {
-                val num = Regex("""\+?\d{10,13}""").find(cmd)?.value
-                if (num != null) {
-                    val digits = num.filter { it.isDigit() }
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me")))
-                    "Opening WhatsApp chat."
-                } else {
-                    launchPackage("com.whatsapp")
-                    "Opening WhatsApp."
-                }
-            }
-            cmd.contains("call") -> {
-                val num = Regex("""\+?\d{10,13}""").find(cmd)?.value
-                if (num != null) {
-                    startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num")))
-                    "Opening dialer."
-                } else "Please specify a phone number to call."
-            }
-            cmd.contains("youtube") -> {
-                launchPackage("com.google.android.youtube")
-                "Opening YouTube."
-            }
-            cmd.contains("calculator") -> {
-                launchPackage("com.google.android.calculator")
-                "Opening Calculator."
-            }
             isMemoryQuery(cmd) -> {
                 val list = getMemories(prefs)
                 if (list.isEmpty()) "No personal preferences saved yet. Tell me what you like or dislike!"
@@ -445,10 +422,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             savedMem != null -> "Saved to your personal memory:\n\"$savedMem\""
             else -> "Tap 'Get API Key' in Settings to generate your key and unlock natural studio female voice."
         }
-    }
-
-    private fun launchPackage(pkg: String) {
-        packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
     }
 
     private fun enableWakeService() {
@@ -505,12 +478,19 @@ private fun NemoAppRoot(
     val battery = remember { batteryLevel() }
 
     var chatLog by remember {
-        mutableStateOf(listOf(ChatMsg("Hi! I'm $aiName. Ask for a morning briefing, control torch & music, or chat in English & Roman Urdu.", false)))
+        mutableStateOf(listOf(ChatMsg("Hi! I'm $aiName. Call contacts, send WhatsApp messages, set timers, or chat in English & Roman Urdu.", false)))
     }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
-        if (res[Manifest.permission.RECORD_AUDIO] == true) onSpeak("Microphone permission granted.")
+        if (res[Manifest.permission.RECORD_AUDIO] == true) onSpeak("Permissions granted.")
     }
+
+    val allNeededPerms = arrayOf(
+        Manifest.permission.RECORD_AUDIO,
+        Manifest.permission.POST_NOTIFICATIONS,
+        Manifest.permission.READ_CONTACTS,
+        Manifest.permission.CALL_PHONE
+    )
 
     fun submitText(raw: String, jumpToChat: Boolean = true) {
         val text = raw.trim()
@@ -582,7 +562,7 @@ private fun NemoAppRoot(
                         IconButton(onClick = {
                             if (!wakeActive) {
                                 if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                    permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
+                                    permLauncher.launch(allNeededPerms)
                                 } else {
                                     onStartWake()
                                     wakeActive = true
@@ -643,7 +623,7 @@ private fun NemoAppRoot(
                         wakeOn = wakeActive,
                         onOrbTap = {
                             if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
+                                permLauncher.launch(allNeededPerms)
                             } else {
                                 listening = true
                                 onListen { heard ->
@@ -665,7 +645,7 @@ private fun NemoAppRoot(
                         listening = listening,
                         onMic = {
                             if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
+                                permLauncher.launch(allNeededPerms)
                             } else {
                                 listening = true
                                 onListen { heard ->
@@ -727,6 +707,7 @@ private fun NemoAppRoot(
                         onVoiceModel = { voiceModel = it },
                         offline = offline,
                         onOffline = { offline = it },
+                        onGrantPerms = { permLauncher.launch(allNeededPerms) },
                         onPreview = {
                             val who = if (userName.isNotBlank()) userName else "there"
                             onSpeak("Hello $who! My natural female voice is active and ready. How can I help you today?")
@@ -825,7 +806,7 @@ private fun HomeTab(
 
         Text("Quick Voice Commands", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf("Morning briefing", "What is the time?", "Turn on torch", "Play music", "Check battery", "What do you know about me?").forEach { q ->
+            listOf("Morning briefing", "Set timer for 5 minutes", "Open YouTube", "Turn on torch", "Play music", "Check battery").forEach { q ->
                 AssistChip(
                     onClick = { onPrompt(q) },
                     label = { Text(q, color = Color.White, fontSize = 12.sp) },
@@ -956,7 +937,7 @@ private fun HubTab(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             HubTile("Set Alarm", "7:00 AM", Icons.Default.Alarm, Modifier.weight(1f)) { onCmd("alarm 7:00") }
-            HubTile("Dismiss Alarm", "Turn Off", Icons.Default.AlarmOff, Modifier.weight(1f)) { onCmd("dismiss alarm") }
+            HubTile("5 Min Timer", "Quick Countdown", Icons.Default.Timer, Modifier.weight(1f)) { onCmd("set timer for 5 minutes") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             HubTile(if (torchOn) "Torch ON" else "Torch OFF", "Flashlight", Icons.Default.FlashlightOn, Modifier.weight(1f), torchOn) { onTorch() }
@@ -991,7 +972,8 @@ private fun HubTab(
                     }
                     Button(
                         onClick = {
-                            val d = phone.filter { it.isDigit() }
+                            var d = phone.filter { it.isDigit() }
+                            if (d.startsWith("03") && d.length == 11) d = "92" + d.substring(1)
                             if (d.isNotEmpty()) ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me")))
                         },
                         modifier = Modifier.weight(1f),
@@ -1084,6 +1066,7 @@ private fun SettingsTab(
     onVoiceModel: (String) -> Unit,
     offline: Boolean,
     onOffline: (Boolean) -> Unit,
+    onGrantPerms: () -> Unit,
     onPreview: () -> Unit,
     onSave: () -> Unit
 ) {
@@ -1094,9 +1077,12 @@ private fun SettingsTab(
         Text("Settings & Voice Studio", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF111827), border = BorderStroke(1.dp, Color(0xFF1E293B)), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Identity", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+                Text("Identity & Permissions", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
                 OutlinedTextField(value = aiName, onValueChange = onAiName, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Assistant Name") })
                 OutlinedTextField(value = userName, onValueChange = onUserName, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Your Name") })
+                OutlinedButton(onClick = onGrantPerms, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, Color(0xFF10B981))) {
+                    Icon(Icons.Default.Security, null, tint = Color(0xFF10B981)); Spacer(Modifier.width(8.dp)); Text("Allow Mic, Contacts & Call Permissions", color = Color.White, fontSize = 12.sp)
+                }
             }
         }
         Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF111827), border = BorderStroke(1.dp, Color(0xFF1E293B)), modifier = Modifier.fillMaxWidth()) {
@@ -1225,8 +1211,9 @@ private fun detectAndSaveMemory(prefs: SharedPreferences, raw: String): String? 
 }
 
 private fun isDeviceAction(q: String): Boolean {
+    if (SmartAutomation.isAutomationCommand(q)) return true
     val s = q.lowercase()
-    return listOf("briefing", "status", "torch", "flashlight", "battery", "silent", "vibrate", "ring mode", "volume", "alarm", "wifi", "bluetooth", "call", "whatsapp", "youtube", "calculator", "time", "date", "play music", "next song", "pause", "note ").any { s.contains(it) }
+    return listOf("briefing", "status", "torch", "flashlight", "battery", "silent", "vibrate", "ring mode", "volume", "alarm", "wifi", "bluetooth", "time", "date", "play music", "next song", "pause", "note ").any { s.contains(it) }
 }
 
 private suspend fun queryOpenAi(apiKey: String, prompt: String, aiName: String, userName: String, mems: List<String>, chat: List<ChatMsg>): String =
