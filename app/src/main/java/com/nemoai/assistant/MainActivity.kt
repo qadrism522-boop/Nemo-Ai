@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -137,15 +138,29 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun setupOfflineVoice() {
         val engine = tts ?: return
         runCatching {
-            val voices = engine.voices.orEmpty().filter { it.locale.language.equals("en", true) }
-            val female = voices.firstOrNull {
-                val info = (it.name + " " + it.features.joinToString(" ")).lowercase(Locale.ROOT)
-                info.contains("female") || info.contains("woman") || info.contains("sfg") || info.contains("tpf")
+            val allVoices = engine.voices.orEmpty()
+            // Prioritize natural female voices (South Asian English first, then US/UK female)
+            val preferredNames = listOf(
+                "en-in-x-ena", "en-in-x-enc", "en-us-x-sfg", "en-us-x-tpf",
+                "en-gb-x-gba", "en-gb-x-gbc", "female", "woman"
+            )
+            val bestFemale = preferredNames.firstNotNullOfOrNull { target ->
+                allVoices.firstOrNull { v ->
+                    v.name.lowercase(Locale.ROOT).contains(target) && !v.isNetworkConnectionRequired
+                } ?: allVoices.firstOrNull { v ->
+                    v.name.lowercase(Locale.ROOT).contains(target)
+                }
             }
-            if (female != null) engine.voice = female else engine.language = Locale.US
-            engine.setSpeechRate(0.98f)
-            engine.setPitch(1.10f)
-        }.onFailure { engine.language = Locale.US }
+            if (bestFemale != null) {
+                engine.voice = bestFemale
+            } else {
+                engine.language = Locale("en", "IN")
+            }
+            engine.setSpeechRate(0.95f)
+            engine.setPitch(1.15f)
+        }.onFailure {
+            engine.language = Locale.US
+        }
     }
 
     private fun speakVoice(rawText: String) {
@@ -159,7 +174,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         if (key.isNotEmpty() && hdOn) {
             uiScope.launch {
                 val mp3 = fetchStudioAudio(key, clean, voiceId)
-                if (mp3 != null && mp3.exists()) playMp3(mp3) else speakTts(clean)
+                if (mp3 != null && mp3.exists()) {
+                    playMp3(mp3)
+                } else {
+                    speakTts(clean)
+                }
             }
         } else {
             speakTts(clean)
@@ -174,6 +193,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     .put("model", "tts-1")
                     .put("input", text.take(600))
                     .put("voice", voice)
+                    .put("speed", 1.0)
                     .toString()
                     .toRequestBody("application/json; charset=utf-8".toMediaType())
                 val req = Request.Builder()
@@ -395,7 +415,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             cmd.contains("whatsapp") -> {
                 val num = Regex("""\+?\d{10,13}""").find(cmd)?.value
                 if (num != null) {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me{num.filter { it.isDigit() }}")))
+                    val digits = num.filter { it.isDigit() }
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me")))
                     "Opening WhatsApp chat."
                 } else {
                     launchPackage("com.whatsapp")
@@ -423,7 +444,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 else "Here is what I remember:\n• " + list.joinToString("\n• ")
             }
             savedMem != null -> "Saved to your personal memory:\n\"$savedMem\""
-            else -> "Add your OpenAI API Key in Settings for full AI conversations and natural studio female voice."
+            else -> "Tap 'Get API Key' in Settings to generate your key and unlock natural studio female voice."
         }
     }
 
@@ -551,7 +572,7 @@ private fun NemoAppRoot(
                                     letterSpacing = 1.5.sp
                                 )
                                 Text(
-                                    text = if (apiKey.isNotBlank()) "Studio Female Voice • Ready" else "Offline Mode • ${memList.size} Memories",
+                                    text = if (apiKey.isNotBlank()) "Studio Female Voice • Ready" else "Female Voice • ${memList.size} Memories",
                                     fontSize = 11.sp,
                                     color = Color(0xFF94A3B8)
                                 )
@@ -709,7 +730,7 @@ private fun NemoAppRoot(
                         onOffline = { offline = it },
                         onPreview = {
                             val who = if (userName.isNotBlank()) userName else "there"
-                            onSpeak("Hello $who! My studio female voice is ready. How can I help you today?")
+                            onSpeak("Hello $who! My natural female voice is active and ready. How can I help you today?")
                         },
                         onSave = {
                             val safe = aiName.trim().ifBlank { "Nimo" }
@@ -1067,6 +1088,9 @@ private fun SettingsTab(
     onPreview: () -> Unit,
     onSave: () -> Unit
 ) {
+    val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("Settings & Voice Studio", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF111827), border = BorderStroke(1.dp, Color(0xFF1E293B)), modifier = Modifier.fillMaxWidth()) {
@@ -1080,12 +1104,12 @@ private fun SettingsTab(
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Studio Female Voice", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("HD Human-Like Voice", color = Color.White, modifier = Modifier.weight(1f))
+                    Text("HD Human-Like Female Voice", color = Color.White, modifier = Modifier.weight(1f))
                     Switch(checked = hdVoice, onCheckedChange = onHdVoice)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("nova" to "Nova", "shimmer" to "Shimmer", "alloy" to "Alloy").forEach { (id, lbl) ->
-                        FilterChip(selected = voiceModel == id, onClick = { onVoiceModel(id) }, label = { Text(lbl) })
+                    listOf("nova" to "Nova (Warm)", "shimmer" to "Shimmer (Soft)", "alloy" to "Alloy (Clear)").forEach { (id, lbl) ->
+                        FilterChip(selected = voiceModel == id, onClick = { onVoiceModel(id) }, label = { Text(lbl, fontSize = 11.sp) })
                     }
                 }
                 OutlinedButton(onClick = onPreview, modifier = Modifier.fillMaxWidth()) {
@@ -1099,7 +1123,7 @@ private fun SettingsTab(
         }
         Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF111827), border = BorderStroke(1.dp, Color(0xFF1E293B)), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("OpenAI API Key", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+                Text("API Key Connection", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = onApiKey,
@@ -1107,7 +1131,45 @@ private fun SettingsTab(
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    placeholder = { Text("sk-...") }
+                    placeholder = { Text("Paste API Key (sk-...)") }
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://openai.com")))
+                            }.onFailure {
+                                Toast.makeText(ctx, "Browser unavailable", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(1.dp, Color(0xFF00E5FF))
+                    ) {
+                        Icon(Icons.Default.OpenInBrowser, null, tint = Color(0xFF00E5FF), modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Get API Key", color = Color(0xFF00E5FF), fontSize = 12.sp)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            val clipText = clipboard.getText()?.text?.trim().orEmpty()
+                            if (clipText.isNotEmpty()) {
+                                onApiKey(clipText)
+                                Toast.makeText(ctx, "API Key Pasted!", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ContentPaste, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Paste Key", fontSize = 12.sp)
+                    }
+                }
+                Text(
+                    "Tap 'Get API Key' to open browser, create & copy your key, then tap 'Paste Key' here.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 11.sp
                 )
             }
         }
@@ -1172,19 +1234,4 @@ private suspend fun queryOpenAi(apiKey: String, prompt: String, aiName: String, 
     withContext(Dispatchers.IO) {
         try {
             val client = OkHttpClient.Builder().callTimeout(35, TimeUnit.SECONDS).build()
-            val memStr = if (mems.isEmpty()) "None yet." else mems.joinToString("; ")
-            val sys = "You are $aiName, a modern female personal AI assistant. User name: ${userName.ifBlank { "Friend" }}. Saved user preferences: $memStr. Reply concisely in clean English or Roman Urdu matching the user."
-            val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", sys))
-            chat.forEach { msgs.put(JSONObject().put("role", if (it.isUser) "user" else "assistant").put("content", it.text)) }
-            msgs.put(JSONObject().put("role", "user").put("content", prompt))
-            val body = JSONObject().put("model", "gpt-4o-mini").put("messages", msgs).toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-            val req = Request.Builder().url("https://openai.com").header("Authorization", "Bearer $apiKey").post(body).build()
-            client.newCall(req).execute().use { r ->
-                val obj = JSONObject(r.body?.string().orEmpty())
-                if (!r.isSuccessful) "API Error (${r.code}). Check API Key in Settings."
-                else obj.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-            }
-        } catch (e: Exception) {
-            "Network error: ${e.localizedMessage ?: "Failed"}"
-        }
-    }
+            val memStr = if (mems.isEmpty()) "None yet." else
