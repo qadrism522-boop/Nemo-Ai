@@ -21,7 +21,7 @@
     </path>
     <path
         android:pathData="M54,14 A40,40 0 1,1 53.9,14 Z"
-        android:strokeWidth="1.2"
-        android:strokeColor="#3300E5FF"
+        android:strokeWidth="1.5"
+        android:strokeColor="#4400E5FF"
         android:fillColor="#00000000" />
 </vector>
