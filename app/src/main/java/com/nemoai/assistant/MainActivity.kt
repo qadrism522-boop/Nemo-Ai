@@ -1244,3 +1244,6 @@ private suspend fun queryOpenAi(apiKey: String, prompt: String, aiName: String, 
                 val obj = JSONObject(r.body?.string().orEmpty())
                 if (!r.isSuccessful) "API Error (${r.code}). Check API Key in Settings."
                 else obj.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+            }
+        } catch (e: Exception) {
+            "Network error: ${e.localizedMessage ?: "Failed"
