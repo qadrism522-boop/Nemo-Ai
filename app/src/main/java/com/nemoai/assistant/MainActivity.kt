@@ -4,15 +4,23 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.*
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.view.KeyEvent
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +31,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,12 +54,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -65,10 +72,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-data class ChatMessage(val text: String, val isUser: Boolean, val time: String = "")
+data class ChatMessage(val text: String, val isUser: Boolean)
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
@@ -76,18 +86,32 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var speech: SpeechRecognizer? = null
     private var speechCallback: ((String) -> Unit)? = null
     private val ioScope = CoroutineScope(Dispatchers.Main)
+    private var isTorchActive = false
 
     private val wakeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val name = getSharedPreferences("nemo", 0).getString("user_name", "")?.trim().orEmpty()
-            val greeting = if (name.isNotEmpty()) "جی $name، میں سن رہی ہوں" else "جی فرمائیے، میں سن رہی ہوں"
+            val greeting = if (name.isNotEmpty()) "Yes $name, I am listening." else "Yes, how can I help you?"
             speakSmart(greeting)
-            startListening { text -> handleCommand(text) }
+            startListening { text ->
+                val reply = handleCommand(text)
+                speakSmart(reply)
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
         tts = TextToSpeech(this, this)
         ContextCompat.registerReceiver(
             this,
@@ -102,7 +126,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 speak = ::speakSmart,
                 startWake = ::startWake,
                 stopWake = ::stopWake,
-                refreshOfflineVoice = ::configureOfflineFemaleVoice
+                refreshOfflineVoice = ::configureOfflineFemaleVoice,
+                getBatteryPercent = ::getBatteryPercentage
             )
         }
     }
@@ -117,21 +142,21 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val engine = tts ?: return
         runCatching {
             val voices = engine.voices.orEmpty()
-            val urduVoices = voices.filter { it.locale.language.equals("ur", true) }
-            val femaleUrdu = urduVoices.firstOrNull {
+            val enVoices = voices.filter { it.locale.language.equals("en", true) }
+            val femaleVoice = enVoices.firstOrNull {
                 val tag = (it.name + " " + it.features.joinToString(" ")).lowercase(Locale.ROOT)
-                tag.contains("female") || tag.contains("woman") || tag.contains("f00") || tag.contains("ur-pk-x-urm")
+                tag.contains("female") || tag.contains("woman") || tag.contains("sfg") || tag.contains("tpf") || tag.contains("en-us-x-sfg")
             }
-            val selected = femaleUrdu ?: urduVoices.firstOrNull()
+            val selected = femaleVoice ?: enVoices.firstOrNull()
             if (selected != null) {
                 engine.voice = selected
             } else {
-                engine.language = Locale("ur", "PK")
+                engine.language = Locale.US
             }
-            engine.setSpeechRate(0.96f)
-            engine.setPitch(1.12f)
+            engine.setSpeechRate(0.98f)
+            engine.setPitch(1.10f)
         }.onFailure {
-            engine.language = Locale("ur", "PK")
+            engine.language = Locale.US
         }
     }
 
@@ -230,7 +255,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
-                Toast.makeText(this@MainActivity, "آواز واضح نہیں آئی، دوبارہ بولیں", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Could not hear clearly, please try again", Toast.LENGTH_SHORT).show()
             }
             override fun onResults(results: Bundle?) {
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
@@ -241,11 +266,48 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ur-PK")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ur-PK")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, getSharedPreferences("nemo", 0).getBoolean("offline_only", false))
         }
         speech?.startListening(intent)
+    }
+
+    private fun sendMediaKey(keyCode: Int) {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    private fun setTorchState(turnOn: Boolean): Boolean {
+        return runCatching {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = cm.cameraIdList.firstOrNull {
+                cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (id != null) {
+                cm.setTorchMode(id, turnOn)
+                isTorchActive = turnOn
+                true
+            } else false
+        }.getOrDefault(false)
+    }
+
+    private fun getBatteryPercentage(): Int {
+        val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+    }
+
+    private fun isCharging(): Boolean {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        return status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    private fun isOnline(): Boolean {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun handleCommand(raw: String): String {
@@ -253,7 +315,117 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val savedNote = extractAndSavePersonalMemory(prefs, raw)
         val command = raw.lowercase(Locale.ROOT)
         return when {
-            command.contains("alarm") || command.contains("الارم") -> {
+            // 1. Morning Briefing / Status Summary
+            command.contains("briefing") || command.contains("status") || command.contains("report") -> {
+                val time = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
+                val date = SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date())
+                val bat = getBatteryPercentage()
+                val net = if (isOnline()) "connected to internet" else "offline"
+                val memCount = loadMemories(prefs).size
+                "Here is your status report: It is $time on $date. Your battery is at $bat percent, phone is $net, and I have $memCount personal notes saved for you."
+            }
+
+            // 2. Voice Flashlight (Works even when locked)
+            (command.contains("torch") || command.contains("flashlight") || command.contains("flash")) &&
+                (command.contains("off") || command.contains("band") || command.contains("close")) -> {
+                setTorchState(false)
+                "Flashlight turned off."
+            }
+            command.contains("torch") || command.contains("flashlight") || command.contains("flash") -> {
+                val ok = setTorchState(true)
+                if (ok) "Flashlight turned on." else "Flashlight is not available on this device."
+            }
+
+            // 3. Battery Status (Works even when locked)
+            command.contains("battery") || command.contains("charging") -> {
+                val pct = getBatteryPercentage()
+                val state = if (isCharging()) "and currently charging" else "and not charging"
+                "Your battery level is $pct percent $state."
+            }
+
+            // 4. Time & Date (Works even when locked)
+            command.contains("time") || command.contains("baje") || command.contains("waqt") -> {
+                val now = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
+                "The current time is $now."
+            }
+            command.contains("date") || command.contains("tarikh") || command.contains("today") -> {
+                val today = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault()).format(Date())
+                "Today is $today."
+            }
+
+            // 5. Sound & Volume Profiles
+            command.contains("silent") || command.contains("mute") -> {
+                runCatching {
+                    val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                    am.ringerMode = AudioManager.RINGER_MODE_SILENT
+                }
+                "Phone set to silent mode."
+            }
+            command.contains("vibrate") -> {
+                runCatching {
+                    val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                    am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                }
+                "Phone set to vibrate mode."
+            }
+            command.contains("ring mode") || command.contains("normal mode") || command.contains("unmute") -> {
+                runCatching {
+                    val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                    am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                }
+                "Phone ringer turned back on."
+            }
+            command.contains("volume down") || command.contains("awaz kam") -> {
+                val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                "Volume lowered."
+            }
+            command.contains("volume") || command.contains("awaz") -> {
+                val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                "Media volume increased."
+            }
+
+            // 6. Music Controls (Works even when locked)
+            command.contains("next song") || command.contains("agla gana") || command.contains("next track") -> {
+                sendMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+                "Playing next song."
+            }
+            command.contains("previous song") || command.contains("pichla gana") -> {
+                sendMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                "Playing previous song."
+            }
+            command.contains("pause") || command.contains("stop music") || command.contains("gana band") -> {
+                sendMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+                "Music paused."
+            }
+            command.contains("play music") || command.contains("play song") || command.contains("gana chalao") || command.contains("song play") -> {
+                sendMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+                runCatching {
+                    val intent = Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_APP_MUSIC)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    startActivity(intent)
+                }
+                "Playing music from your player."
+            }
+
+            // 7. Quick Notes / Tasks
+            command.startsWith("note ") || command.startsWith("add task ") || command.startsWith("note likho ") -> {
+                val taskText = raw.substringAfter(" ").trim()
+                if (taskText.isNotEmpty()) {
+                    addMemoryItem(prefs, "Task: $taskText")
+                    "Saved to your tasks: $taskText"
+                } else "Please tell me what note to save."
+            }
+
+            // 8. Alarms
+            command.contains("dismiss alarm") || command.contains("alarm band") || command.contains("off alarm") -> {
+                runCatching { startActivity(Intent(AlarmClock.ACTION_DISMISS_ALARM)) }
+                "Opening alarms so you can dismiss it."
+            }
+            command.contains("alarm") -> {
                 val hourMatch = Regex("""(\d{1,2})(?::(\d{2}))?""").find(command)
                 val hour = hourMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
                 val minute = hourMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
@@ -265,58 +437,58 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                     }
                     runCatching { startActivity(i) }
-                    "جی بالکل، میں نے الارم سیٹ کرنے کے لیے گھڑی کھول دی ہے۔"
+                    "Setting alarm for $hour:${minute.toString().padStart(2, '0')}."
                 } else {
-                    "براہ کرم وقت بھی بتائیں، جیسے صبح 7 بجے کا الارم۔"
+                    "Please specify the time, for example: Set alarm for 7:00."
                 }
             }
-            command.contains("wifi") || command.contains("وائی فائی") -> {
+
+            // 9. System Settings & Apps
+            command.contains("wifi") || command.contains("wi-fi") -> {
                 startActivity(Intent(Settings.Panel.ACTION_WIFI))
-                "وائی فائی کی سیٹنگز کھول دی ہیں۔"
+                "Opening Wi-Fi settings panel."
             }
-            command.contains("bluetooth") || command.contains("بلوٹوتھ") -> {
+            command.contains("bluetooth") -> {
                 startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                "بلوٹوتھ آن کرنے کی درخواست بھیج دی ہے۔"
+                "Requesting to turn on Bluetooth."
             }
-            command.contains("volume") || command.contains("آواز") -> {
-                val am = getSystemService(AUDIO_SERVICE) as AudioManager
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                "فون کی آواز بڑھا دی ہے۔"
-            }
-            command.contains("whatsapp") || command.contains("واٹس ایپ") -> {
+            command.contains("whatsapp") -> {
                 val number = Regex("""\+?\d{10,13}""").find(command)?.value
                 if (number != null) {
                     val digits = number.filter { it.isDigit() }
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me")))
-                    "واٹس ایپ چیٹ کھول دی ہے۔"
+                    "Opening WhatsApp chat."
                 } else {
-                    "واٹس ایپ کے لیے نمبر بھی بتائیں۔"
+                    openApp("com.whatsapp")
+                    "Opening WhatsApp."
                 }
             }
-            command.contains("call") || command.contains("کال") -> {
+            command.contains("call") -> {
                 val number = Regex("""\+?\d{10,13}""").find(command)?.value
                 if (number != null) {
                     startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")))
-                    "ڈائلر کھول دیا ہے۔"
+                    "Opening phone dialer."
                 } else {
-                    "کال کرنے کے لیے نمبر بتائیں۔"
+                    "Please specify a phone number to call."
                 }
             }
             command.contains("youtube") -> {
                 openApp("com.google.android.youtube")
-                "یوٹیوب کھول رہی ہوں۔"
+                "Launching YouTube."
             }
-            command.contains("calculator") || command.contains("کیلکولیٹر") -> {
+            command.contains("calculator") -> {
                 openApp("com.google.android.calculator")
-                "کیلکولیٹر کھول دیا ہے۔"
+                "Opening Calculator."
             }
+
+            // 10. Personal Memory
             isMemoryRecallQuery(command) -> {
                 val memories = loadMemories(prefs)
-                if (memories.isEmpty()) "ابھی تک آپ نے مجھے اپنی کوئی خاص پسند یا ناپسند نہیں بتائی۔"
-                else "مجھے آپ کے بارے میں یہ باتیں یاد ہیں:\n• " + memories.joinToString("\n• ")
+                if (memories.isEmpty()) "You haven't shared any personal preferences yet. Tell me what you like or dislike!"
+                else "Here is what I remember about you:\n• " + memories.joinToString("\n• ")
             }
-            savedNote != null -> "جی بالکل! میں نے یہ بات ہمیشہ کے لیے یاد رکھ لی ہے:\n\"$savedNote\""
-            else -> "AI سے تفصیلی اور قدرتی گفتگو کے لیے Settings میں اپنی OpenAI API Key شامل کریں۔"
+            savedNote != null -> "Got it! I have saved this to your personal memory:\n\"$savedNote\""
+            else -> "Add your OpenAI API Key in Settings to unlock full intelligent AI chat and natural studio voice."
         }
     }
 
@@ -329,15 +501,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             val i = Intent(this, WakeWordService::class.java)
             ContextCompat.startForegroundService(this, i)
-            speakSmart("ویک موڈ آن کر دیا ہے")
+            speakSmart("Wake word listener activated.")
         } else {
-            speakSmart("پہلے مائیکروفون کی اجازت دیں")
+            speakSmart("Please grant microphone permission first.")
         }
     }
 
     private fun stopWake() {
         stopService(Intent(this, WakeWordService::class.java))
-        speakSmart("ویک موڈ بند کر دیا ہے")
+        speakSmart("Wake word listener turned off.")
     }
 
     override fun onDestroy() {
@@ -357,14 +529,15 @@ private fun NemoApp(
     speak: (String) -> Unit,
     startWake: () -> Unit,
     stopWake: () -> Unit,
-    refreshOfflineVoice: () -> Unit
+    refreshOfflineVoice: () -> Unit,
+    getBatteryPercent: () -> Int
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("nemo", 0) }
     val chatListState = rememberLazyListState()
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var currentPage by remember { mutableIntStateOf(0) }
     var prompt by remember { mutableStateOf("") }
     var aiName by remember { mutableStateOf(prefs.getString("ai_name", "Nimo") ?: "Nimo") }
     var userName by remember { mutableStateOf(prefs.getString("user_name", "") ?: "") }
@@ -378,12 +551,13 @@ private fun NemoApp(
     var torchOn by remember { mutableStateOf(false) }
     var memories by remember { mutableStateOf(loadMemories(prefs)) }
     var newMemoryText by remember { mutableStateOf("") }
+    val batteryPercent = remember { getBatteryPercent() }
 
     var messages by remember {
         mutableStateOf(
             listOf(
                 ChatMessage(
-                    text = "السلام علیکم! میں $aiName ہوں۔ آپ مجھ سے اردو یا انگلش میں بات کر سکتے ہیں، میں آپ کی ہر پسند اور ناپسند یاد رکھوں گی۔",
+                    text = "Hi! I'm $aiName, your personal AI assistant. Ask for a morning briefing, control flashlight & music hands-free, or chat in English & Roman Urdu.",
                     isUser = false
                 )
             )
@@ -392,13 +566,14 @@ private fun NemoApp(
 
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         if (result[Manifest.permission.RECORD_AUDIO] == true) {
-            speak("مائیکروفون کی اجازت مل گئی ہے")
+            speak("Microphone permission granted.")
         }
     }
 
-    fun sendUserMessage(rawInput: String) {
+    fun sendUserMessage(rawInput: String, switchToChat: Boolean = true) {
         val text = rawInput.trim()
         if (text.isEmpty() || busy) return
+        if (switchToChat) currentPage = 1
         prompt = ""
         messages = messages + ChatMessage(text, isUser = true)
         extractAndSavePersonalMemory(prefs, text)
@@ -406,7 +581,7 @@ private fun NemoApp(
         userName = prefs.getString("user_name", userName) ?: userName
 
         scope.launch {
-            chatListState.animateScrollToItem(messages.size - 1)
+            if (messages.isNotEmpty()) chatListState.animateScrollToItem(messages.size - 1)
         }
 
         if (looksLikeDeviceCommand(text) || isMemoryRecallQuery(text.lowercase(Locale.ROOT))) {
@@ -431,17 +606,17 @@ private fun NemoApp(
         }
     }
 
-    val bgDark = Color(0xFF070B14)
-    val cardDark = Color(0xFF111827)
+    val bgDark = Color(0xFF070A12)
+    val navDark = Color(0xFF0C1220)
     val accentCyan = Color(0xFF00E5FF)
-    val accentViolet = Color(0xFF8B5CF6)
+    val accentPurple = Color(0xFF7C3AED)
 
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = accentCyan,
-            secondary = accentViolet,
+            secondary = accentPurple,
             background = bgDark,
-            surface = cardDark
+            surface = Color(0xFF111827)
         )
     ) {
         Scaffold(
@@ -452,18 +627,29 @@ private fun NemoApp(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(32.dp)
                                     .clip(CircleShape)
-                                    .background(Brush.linearGradient(listOf(accentCyan, accentViolet))),
+                                    .background(Brush.linearGradient(listOf(accentCyan, accentPurple))),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(10.dp))
                             Column {
-                                Text(aiName.uppercase(Locale.ROOT), fontWeight = FontWeight.Bold, fontSize = 17.sp, letterSpacing = 1.5.sp)
                                 Text(
-                                    if (apiKey.isNotBlank()) "HD Female Voice • Online AI" else "Device Mode • ${memories.size} Memories",
+                                    text = when (currentPage) {
+                                        0 -> aiName.uppercase(Locale.ROOT)
+                                        1 -> "AI CHAT"
+                                        2 -> "SMART HUB"
+                                        3 -> "MEMORY VAULT"
+                                        else -> "SETTINGS"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    letterSpacing = 1.5.sp
+                                )
+                                Text(
+                                    text = if (apiKey.isNotBlank()) "Studio Female Voice • Ready" else "Offline Mode • ${memories.size} Memories",
                                     fontSize = 11.sp,
                                     color = Color(0xFF94A3B8)
                                 )
@@ -486,33 +672,34 @@ private fun NemoApp(
                         }) {
                             Icon(
                                 if (wakeOn) Icons.Default.RecordVoiceOver else Icons.Outlined.VoiceOverOff,
-                                contentDescription = "Wake Mode",
-                                tint = if (wakeOn) accentCyan else Color(0xFF94A3B8)
+                                contentDescription = "Wake Word",
+                                tint = if (wakeOn) accentCyan else Color(0xFF64748B)
                             )
                         }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0B1120), titleContentColor = Color.White)
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = navDark, titleContentColor = Color.White)
                 )
             },
             bottomBar = {
-                NavigationBar(containerColor = Color(0xFF0B1120), tonalElevation = 8.dp) {
-                    val navItems = listOf(
-                        Triple("Assistant", Icons.Default.ChatBubble, 0),
-                        Triple("Controls", Icons.Default.GridView, 1),
-                        Triple("Memory", Icons.Default.Psychology, 2),
-                        Triple("Settings", Icons.Default.Settings, 3)
+                NavigationBar(containerColor = navDark, tonalElevation = 8.dp) {
+                    val pages = listOf(
+                        Triple("Home", Icons.Default.Home, 0),
+                        Triple("Chat", Icons.Default.ChatBubble, 1),
+                        Triple("Hub", Icons.Default.Widgets, 2),
+                        Triple("Memory", Icons.Default.Psychology, 3),
+                        Triple("Settings", Icons.Default.Settings, 4)
                     )
-                    navItems.forEach { (label, icon, index) ->
+                    pages.forEach { (label, icon, index) ->
                         NavigationBarItem(
-                            selected = selectedTab == index,
+                            selected = currentPage == index,
                             onClick = {
-                                if (index == 2) memories = loadMemories(prefs)
-                                selectedTab = index
+                                if (index == 3) memories = loadMemories(prefs)
+                                currentPage = index
                             },
-                            icon = { Icon(icon, contentDescription = label) },
-                            label = { Text(label, fontSize = 11.sp) },
+                            icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
+                            label = { Text(label, fontSize = 10.sp, maxLines = 1) },
                             colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = Color(0xFF070B14),
+                                selectedIconColor = Color(0xFF070A12),
                                 selectedTextColor = accentCyan,
                                 indicatorColor = accentCyan,
                                 unselectedIconColor = Color(0xFF94A3B8),
@@ -527,10 +714,32 @@ private fun NemoApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .background(Brush.verticalGradient(listOf(Color(0xFF070B14), Color(0xFF0D1426))))
+                    .background(Brush.verticalGradient(listOf(Color(0xFF070A12), Color(0xFF0D1426))))
             ) {
-                when (selectedTab) {
-                    0 -> ChatHomeScreen(
+                when (currentPage) {
+                    0 -> HomeDashboardPage(
+                        aiName = aiName,
+                        userName = userName,
+                        memoryCount = memories.size,
+                        batteryPercent = batteryPercent,
+                        isListening = isListening,
+                        wakeOn = wakeOn,
+                        onStartVoice = {
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                permissions.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
+                            } else {
+                                isListening = true
+                                listen { heard ->
+                                    isListening = false
+                                    sendUserMessage(heard, switchToChat = true)
+                                }
+                            }
+                        },
+                        onQuickPrompt = { q -> sendUserMessage(q, switchToChat = true) },
+                        onNavigate = { page -> currentPage = page }
+                    )
+
+                    1 -> ChatPage(
                         aiName = aiName,
                         messages = messages,
                         listState = chatListState,
@@ -545,20 +754,23 @@ private fun NemoApp(
                                 isListening = true
                                 listen { heard ->
                                     isListening = false
-                                    sendUserMessage(heard)
+                                    sendUserMessage(heard, switchToChat = false)
                                 }
                             }
                         },
-                        onSendClick = { sendUserMessage(prompt) }
+                        onSendClick = { sendUserMessage(prompt, switchToChat = false) },
+                        onClearChat = {
+                            messages = listOf(ChatMessage("Chat cleared. How can I assist you now?", isUser = false))
+                        }
                     )
 
-                    1 -> ControlsScreen(
+                    2 -> SmartHubPage(
                         torchOn = torchOn,
                         onToggleTorch = {
                             runCatching {
-                                val cm = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+                                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
                                 val id = cm.cameraIdList.firstOrNull {
-                                    cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                                    cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
                                 }
                                 if (id != null) {
                                     torchOn = !torchOn
@@ -579,7 +791,7 @@ private fun NemoApp(
                         }
                     )
 
-                    2 -> MemoryScreen(
+                    3 -> MemoryVaultPage(
                         memories = memories,
                         newMemoryText = newMemoryText,
                         onNewMemoryChange = { newMemoryText = it },
@@ -600,7 +812,7 @@ private fun NemoApp(
                         }
                     )
 
-                    3 -> SettingsScreen(
+                    4 -> SettingsPage(
                         aiName = aiName,
                         onAiNameChange = { aiName = it },
                         userName = userName,
@@ -614,8 +826,8 @@ private fun NemoApp(
                         offlineOnly = offlineOnly,
                         onOfflineOnlyChange = { offlineOnly = it },
                         onTestVoice = {
-                            val testLine = "السلام علیکم ${userName.ifBlank { "جناب" }}! میری آواز اب بالکل صاف اور قدرتی ہے۔ بتائیے میں آپ کی کیا مدد کر سکتی ہوں؟"
-                            speak(testLine)
+                            val namePart = if (userName.isNotBlank()) userName else "there"
+                            speak("Hello $namePart! My studio female voice is active and ready. How can I assist you today?")
                         },
                         onSave = {
                             val safeAi = aiName.trim().ifBlank { "Nimo" }
@@ -629,8 +841,8 @@ private fun NemoApp(
                                 .putBoolean("offline_only", offlineOnly)
                                 .apply()
                             refreshOfflineVoice()
-                            Toast.makeText(context, "Settings Saved Successfully", Toast.LENGTH_SHORT).show()
-                            selectedTab = 0
+                            Toast.makeText(context, "Settings Saved", Toast.LENGTH_SHORT).show()
+                            currentPage = 0
                         }
                     )
                 }
@@ -640,7 +852,200 @@ private fun NemoApp(
 }
 
 @Composable
-private fun ChatHomeScreen(
+private fun HomeDashboardPage(
+    aiName: String,
+    userName: String,
+    memoryCount: Int,
+    batteryPercent: Int,
+    isListening: Boolean,
+    wakeOn: Boolean,
+    onStartVoice: () -> Unit,
+    onQuickPrompt: (String) -> Unit,
+    onNavigate: (Int) -> Unit
+) {
+    val hour = remember { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
+    val greeting = when {
+        hour < 12 -> "Good Morning"
+        hour < 17 -> "Good Afternoon"
+        else -> "Good Evening"
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "home_orb")
+    val scale by infiniteTransition.animateFloat(
+        initialValue = 0.95f,
+        targetValue = 1.05f,
+        animationSpec = infiniteRepeatable(tween(1800, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "scale"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // Greeting + Live Status Pills
+        Column {
+            Text(
+                text = if (userName.isNotBlank()) "$greeting, $userName" else greeting,
+                color = Color.White,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusBadge("Battery $batteryPercent%", Color(0xFF10B981))
+                StatusBadge(if (wakeOn) "Lock-Wake ON" else "Lock-Wake OFF", if (wakeOn) Color(0xFF00E5FF) else Color(0xFF94A3B8))
+                StatusBadge("$memoryCount Memories", Color(0xFFA855F7))
+            }
+        }
+
+        // Hero Voice Orb Card
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = Color(0xFF111827),
+            border = BorderStroke(1.dp, Color(0xFF1E293B)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(130.dp)
+                        .scale(if (isListening) scale else 1f)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                listOf(Color(0xFF00E5FF), Color(0xFF7C3AED), Color(0xFF17153B))
+                            )
+                        )
+                        .border(2.dp, Color(0x8800E5FF), CircleShape)
+                        .clickable { onStartVoice() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isListening) Icons.Default.GraphicEq else Icons.Default.Mic,
+                        contentDescription = "Speak",
+                        tint = Color.White,
+                        modifier = Modifier.size(52.dp)
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = if (isListening) "Listening to your voice..." else "Tap Orb to Speak with $aiName",
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = if (wakeOn) "Say '$aiName' anytime—even when phone is locked" else "Tap top-right voice icon to enable lock-screen wake",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
+        // Smart Voice Prompts
+        Text("One-Tap Voice Commands", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val suggestions = listOf(
+                "Morning briefing",
+                "What is the time?",
+                "Turn on torch",
+                "Play music",
+                "Check battery",
+                "What do you know about me?"
+            )
+            suggestions.forEach { text ->
+                AssistChip(
+                    onClick = { onQuickPrompt(text) },
+                    label = { Text(text, color = Color.White, fontSize = 12.sp) },
+                    colors = AssistChipDefaults.assistChipColors(containerColor = Color(0xFF161F33)),
+                    border = BorderStroke(1.dp, Color(0xFF28354F))
+                )
+            }
+        }
+
+        // Explore Modules
+        Text("Explore Modules", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            DashboardNavCard("AI Chat", "Text & voice chat", Icons.Default.ChatBubble, Color(0xFF00E5FF), Modifier.weight(1f)) { onNavigate(1) }
+            DashboardNavCard("Smart Hub", "Torch, music & alarm", Icons.Default.Widgets, Color(0xFFA855F7), Modifier.weight(1f)) { onNavigate(2) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            DashboardNavCard("Memory Vault", "$memoryCount saved notes", Icons.Default.Psychology, Color(0xFF10B981), Modifier.weight(1f)) { onNavigate(3) }
+            DashboardNavCard("Voice & AI", "Studio voice setup", Icons.Default.Tune, Color(0xFFF59E0B), Modifier.weight(1f)) { onNavigate(4) }
+        }
+    }
+}
+
+@Composable
+private fun StatusBadge(label: String, color: Color) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = color.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.4f))
+    ) {
+        Text(
+            text = label,
+            color = color,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun DashboardNavCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xFF111827),
+        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+        modifier = modifier
+            .height(102.dp)
+            .clickable { onClick() }
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .background(accent.copy(alpha = 0.15f), RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = title, tint = accent, modifier = Modifier.size(20.dp))
+            }
+            Column {
+                Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatPage(
     aiName: String,
     messages: List<ChatMessage>,
     listState: androidx.compose.foundation.lazy.LazyListState,
@@ -649,57 +1054,23 @@ private fun ChatHomeScreen(
     busy: Boolean,
     isListening: Boolean,
     onMicClick: () -> Unit,
-    onSendClick: () -> Unit
+    onSendClick: () -> Unit,
+    onClearChat: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "orb")
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse"
-    )
-
     Column(modifier = Modifier.fillMaxSize()) {
-        // Complete Unclipped Glowing Orb Header
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 14.dp, bottom = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(96.dp)
-                    .scale(if (isListening || busy) pulse else 1f)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            listOf(Color(0xFF00E5FF), Color(0xFF7C3AED), Color(0xFF1E1B4B))
-                        )
-                    )
-                    .border(2.dp, Color(0x6600E5FF), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isListening) Icons.Default.Mic else Icons.Default.GraphicEq,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(42.dp)
-                )
+            Text("Conversation with $aiName", color = Color(0xFF94A3B8), fontSize = 12.sp)
+            TextButton(onClick = onClearChat) {
+                Text("Clear Chat", color = Color(0xFF00E5FF), fontSize = 12.sp)
             }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = if (isListening) "Listening..." else if (busy) "$aiName is thinking..." else "Hello, I'm $aiName",
-                color = Color.White,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold
-            )
         }
 
-        // Chat Messages List with Proper RTL for Urdu
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -710,7 +1081,6 @@ private fun ChatHomeScreen(
             contentPadding = PaddingValues(vertical = 8.dp)
         ) {
             items(messages) { msg ->
-                val isUrdu = containsUrdu(msg.text)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start
@@ -724,31 +1094,21 @@ private fun ChatHomeScreen(
                         ),
                         color = if (msg.isUser) Color(0xFF2563EB) else Color(0xFF161F33),
                         border = if (msg.isUser) null else BorderStroke(1.dp, Color(0xFF26334D)),
-                        modifier = Modifier.widthIn(max = 310.dp)
+                        modifier = Modifier.widthIn(max = 305.dp)
                     ) {
-                        CompositionLocalProvider(
-                            LocalLayoutDirection provides if (isUrdu) LayoutDirection.Rtl else LayoutDirection.Ltr
-                        ) {
-                            Text(
-                                text = msg.text,
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                lineHeight = 21.sp,
-                                textAlign = if (isUrdu) TextAlign.Right else TextAlign.Left,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                            )
-                        }
+                        Text(
+                            text = msg.text,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
                     }
                 }
             }
         }
 
-        // Bottom Fixed Professional Input Bar
-        Surface(
-            color = Color(0xFF0B1120),
-            tonalElevation = 6.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Surface(color = Color(0xFF0C1220), tonalElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -763,32 +1123,25 @@ private fun ChatHomeScreen(
                     ),
                     modifier = Modifier.size(48.dp)
                 ) {
-                    Icon(Icons.Default.Mic, contentDescription = "Voice Input", tint = Color(0xFF00E5FF))
+                    Icon(Icons.Default.Mic, contentDescription = "Voice", tint = Color(0xFF00E5FF))
                 }
 
-                val inputIsUrdu = containsUrdu(prompt)
-                CompositionLocalProvider(
-                    LocalLayoutDirection provides if (inputIsUrdu) LayoutDirection.Rtl else LayoutDirection.Ltr
-                ) {
-                    OutlinedTextField(
-                        value = prompt,
-                        onValueChange = onPromptChange,
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        shape = RoundedCornerShape(24.dp),
-                        placeholder = {
-                            Text("Message $aiName...", color = Color(0xFF64748B), fontSize = 14.sp)
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF00E5FF),
-                            unfocusedBorderColor = Color(0xFF334155),
-                            focusedContainerColor = Color(0xFF111827),
-                            unfocusedContainerColor = Color(0xFF111827)
-                        )
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = onPromptChange,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    placeholder = { Text("Ask $aiName anything...", color = Color(0xFF64748B), fontSize = 14.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFF00E5FF),
+                        unfocusedBorderColor = Color(0xFF334155),
+                        focusedContainerColor = Color(0xFF111827),
+                        unfocusedContainerColor = Color(0xFF111827)
                     )
-                }
+                )
 
                 FilledIconButton(
                     onClick = onSendClick,
@@ -797,9 +1150,9 @@ private fun ChatHomeScreen(
                     modifier = Modifier.size(48.dp)
                 ) {
                     if (busy) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color(0xFF070B14))
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color(0xFF070A12))
                     } else {
-                        Icon(Icons.Default.Send, contentDescription = "Send", tint = Color(0xFF070B14))
+                        Icon(Icons.Default.Send, contentDescription = "Send", tint = Color(0xFF070A12))
                     }
                 }
             }
@@ -808,7 +1161,7 @@ private fun ChatHomeScreen(
 }
 
 @Composable
-private fun ControlsScreen(
+private fun SmartHubPage(
     torchOn: Boolean,
     onToggleTorch: () -> Unit,
     onCommand: (String) -> Unit,
@@ -817,38 +1170,93 @@ private fun ControlsScreen(
     onOpenDisplay: () -> Unit,
     onRaiseVolume: () -> Unit
 ) {
+    val context = LocalContext.current
+    var quickPhone by remember { mutableStateOf("") }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Device Quick Controls", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text("Instant shortcuts for phone tools & apps", color = Color(0xFF94A3B8), fontSize = 13.sp)
-        Spacer(Modifier.height(4.dp))
+        Text("Device Automation Hub", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Hands-free music, torch, sound profiles, alarms & calls", color = Color(0xFF94A3B8), fontSize = 13.sp)
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ControlTile("Set Alarm", "7:00 AM", Icons.Default.Alarm, Modifier.weight(1f)) { onCommand("alarm 7:00") }
-            ControlTile("Wi-Fi", "Network Panel", Icons.Default.Wifi, Modifier.weight(1f)) { onOpenWifi() }
+            ControlTile("Play Music", "Start Playlist", Icons.Default.PlayArrow, Modifier.weight(1f)) { onCommand("play music") }
+            ControlTile("Next Song", "Skip Track", Icons.Default.SkipNext, Modifier.weight(1f)) { onCommand("next song") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ControlTile("Bluetooth", "Pair Devices", Icons.Default.Bluetooth, Modifier.weight(1f)) { onOpenBluetooth() }
+            ControlTile("Set Alarm", "7:00 AM", Icons.Default.Alarm, Modifier.weight(1f)) { onCommand("alarm 7:00") }
+            ControlTile("Dismiss Alarm", "Turn Off", Icons.Default.AlarmOff, Modifier.weight(1f)) { onCommand("dismiss alarm") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             ControlTile(
                 if (torchOn) "Torch ON" else "Torch OFF",
-                "Flashlight",
+                "Camera Flash",
                 Icons.Default.FlashlightOn,
                 Modifier.weight(1f),
                 active = torchOn
             ) { onToggleTorch() }
+            ControlTile("Briefing", "Time & Battery", Icons.Default.Summarize, Modifier.weight(1f)) { onCommand("morning briefing") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ControlTile("Brightness", "Screen Settings", Icons.Default.Brightness6, Modifier.weight(1f)) { onOpenDisplay() }
-            ControlTile("Volume Up", "Media Audio", Icons.Default.VolumeUp, Modifier.weight(1f)) { onRaiseVolume() }
+            ControlTile("Silent Mode", "Mute Ringer", Icons.Default.NotificationsOff, Modifier.weight(1f)) { onCommand("silent") }
+            ControlTile("Ring Mode", "Unmute Phone", Icons.Default.NotificationsActive, Modifier.weight(1f)) { onCommand("ring mode") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ControlTile("YouTube", "Open App", Icons.Default.PlayCircleFilled, Modifier.weight(1f)) { onCommand("youtube") }
-            ControlTile("Calculator", "Open App", Icons.Default.Calculate, Modifier.weight(1f)) { onCommand("calculator") }
+            ControlTile("Wi-Fi", "Network Panel", Icons.Default.Wifi, Modifier.weight(1f)) { onOpenWifi() }
+            ControlTile("Bluetooth", "Device Pairing", Icons.Default.Bluetooth, Modifier.weight(1f)) { onOpenBluetooth() }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ControlTile("Brightness", "Display Panel", Icons.Default.Brightness6, Modifier.weight(1f)) { onOpenDisplay() }
+            ControlTile("Volume Up", "Boost Media", Icons.Default.VolumeUp, Modifier.weight(1f)) { onRaiseVolume() }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xFF111827),
+            border = BorderStroke(1.dp, Color(0xFF1E293B)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Quick Call & WhatsApp", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                OutlinedTextField(
+                    value = quickPhone,
+                    onValueChange = { quickPhone = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    placeholder = { Text("Enter number e.g. +923001234567", color = Color(0xFF64748B), fontSize = 13.sp) }
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            val num = quickPhone.trim()
+                            if (num.isNotEmpty()) context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num")))
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
+                    ) {
+                        Icon(Icons.Default.Call, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Call")
+                    }
+                    Button(
+                        onClick = {
+                            val digits = quickPhone.filter { it.isDigit() }
+                            if (digits.isNotEmpty()) context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me")))
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
+                    ) {
+                        Icon(Icons.Default.Chat, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("WhatsApp")
+                    }
+                }
+            }
         }
     }
 }
@@ -867,14 +1275,11 @@ private fun ControlTile(
         color = if (active) Color(0xFF1E3A5F) else Color(0xFF111827),
         border = BorderStroke(1.dp, if (active) Color(0xFF00E5FF) else Color(0xFF1E293B)),
         modifier = modifier
-            .height(104.dp)
+            .height(96.dp)
             .clickable { onClick() }
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Icon(icon, contentDescription = title, tint = Color(0xFF00E5FF), modifier = Modifier.size(26.dp))
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Icon(icon, contentDescription = title, tint = Color(0xFF00E5FF), modifier = Modifier.size(24.dp))
             Column {
                 Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Text(subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
@@ -884,7 +1289,7 @@ private fun ControlTile(
 }
 
 @Composable
-private fun MemoryScreen(
+private fun MemoryVaultPage(
     memories: List<String>,
     newMemoryText: String,
     onNewMemoryChange: (String) -> Unit,
@@ -898,8 +1303,8 @@ private fun MemoryScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Personal Memory", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text("Saved likes, dislikes & habits for this device", color = Color(0xFF94A3B8), fontSize = 13.sp)
+        Text("Personal Memory & Tasks", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Saves your preferences, habits & voice notes automatically", color = Color(0xFF94A3B8), fontSize = 13.sp)
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
@@ -908,7 +1313,7 @@ private fun MemoryScreen(
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
-                placeholder = { Text("Add a preference or fact...", color = Color(0xFF64748B)) },
+                placeholder = { Text("Add preference or task...", color = Color(0xFF64748B), fontSize = 13.sp) },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
@@ -922,21 +1327,22 @@ private fun MemoryScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
                 modifier = Modifier.height(54.dp)
             ) {
-                Text("Add", color = Color(0xFF070B14), fontWeight = FontWeight.Bold)
+                Text("Save", color = Color(0xFF070A12), fontWeight = FontWeight.Bold)
             }
         }
 
         if (memories.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("No memories saved yet. Tell Nimo what you like or dislike!", color = Color(0xFF64748B), fontSize = 13.sp)
+                Text(
+                    "No memories or tasks yet.\nSay 'I love strong coffee' or 'Note buy groceries' to save here.",
+                    color = Color(0xFF64748B),
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(memories) { item ->
-                    val rtl = containsUrdu(item)
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = Color(0xFF111827),
@@ -948,16 +1354,9 @@ private fun MemoryScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
-                            CompositionLocalProvider(
-                                LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-                            ) {
-                                Text(
-                                    text = item,
-                                    color = Color.White,
-                                    fontSize = 14.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
+                            Icon(Icons.Default.BookmarkAdded, null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text(text = item, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
                             IconButton(onClick = { onDeleteMemory(item) }) {
                                 Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFF87171))
                             }
@@ -977,7 +1376,7 @@ private fun MemoryScreen(
 }
 
 @Composable
-private fun SettingsScreen(
+private fun SettingsPage(
     aiName: String,
     onAiNameChange: (String) -> Unit,
     userName: String,
@@ -1000,11 +1399,10 @@ private fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("Assistant Settings", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Settings & Voice Studio", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
 
-        // Card 1: Identity
         SettingsCard("Assistant Identity") {
-            Text("Assistant Name / Wake Word", color = Color(0xFF94A3B8), fontSize = 12.sp)
+            Text("Assistant Name & Wake Word", color = Color(0xFF94A3B8), fontSize = 12.sp)
             OutlinedTextField(
                 value = aiName,
                 onValueChange = onAiNameChange,
@@ -1023,19 +1421,18 @@ private fun SettingsScreen(
             )
         }
 
-        // Card 2: Natural Female Voice
-        SettingsCard("Natural Female Voice (HD)") {
+        SettingsCard("Natural Studio Female Voice") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Enable Studio Female Voice", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("Uses natural human-like female voice when API key is set", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                    Text("HD Human-Like Female Voice", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("Crystal clear natural voice when API Key is active", color = Color(0xFF94A3B8), fontSize = 11.sp)
                 }
                 Switch(checked = hdFemaleVoice, onCheckedChange = onHdFemaleVoiceChange)
             }
 
-            Text("Select Female Voice Tone", color = Color(0xFF94A3B8), fontSize = 12.sp)
+            Text("Voice Personality", color = Color(0xFF94A3B8), fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("nova" to "Nova (Warm)", "shimmer" to "Shimmer (Soft)", "alloy" to "Alloy (Clear)").forEach { (id, label) ->
+                listOf("nova" to "Nova (Warm)", "shimmer" to "Shimmer (Soft)", "alloy" to "Alloy (Crisp)").forEach { (id, label) ->
                     FilterChip(
                         selected = hdVoiceName == id,
                         onClick = { onHdVoiceNameChange(id) },
@@ -1051,181 +1448,10 @@ private fun SettingsScreen(
             ) {
                 Icon(Icons.Default.VolumeUp, null, tint = Color(0xFF00E5FF))
                 Spacer(Modifier.width(8.dp))
-                Text("Test Female Voice", color = Color.White)
+                Text("Preview Studio Voice", color = Color.White)
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Offline Speech Recognition", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("Prefer on-device voice recognition", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                }
-                Switch(checked = offlineOnly, onCheckedChange = onOfflineOnlyChange)
-            }
-        }
-
-        // Card 3: API Connection
-        SettingsCard("AI Brain & Voice Connection") {
-            Text("OpenAI API Key", color = Color(0xFF94A3B8), fontSize = 12.sp)
-            OutlinedTextField(
-                value = apiKey,
-                onValueChange = onApiKeyChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                shape = RoundedCornerShape(12.dp),
-                placeholder = { Text("sk-...") }
-            )
-            Text("Powers both intelligent Urdu/English chat and natural HD female voice.", color = Color(0xFF94A3B8), fontSize = 11.sp)
-        }
-
-        Button(
-            onClick = onSave,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF))
-        ) {
-            Icon(Icons.Default.Check, null, tint = Color(0xFF070B14))
-            Spacer(Modifier.width(8.dp))
-            Text("Save Settings", color = Color(0xFF070B14), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        }
-
-        Spacer(Modifier.height(16.dp))
-    }
-}
-
-@Composable
-private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF111827),
-        border = BorderStroke(1.dp, Color(0xFF1E293B)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 14.sp)
-            content()
-        }
-    }
-}
-
-private fun containsUrdu(text: String): Boolean {
-    return text.any { it in '\u0600'..'\u06FF' }
-}
-
-private fun loadMemories(prefs: SharedPreferences): List<String> {
-    val raw = prefs.getString("user_memories_json", "[]") ?: "[]"
-    return runCatching {
-        val arr = JSONArray(raw)
-        List(arr.length()) { idx -> arr.getString(idx) }.filter { it.isNotBlank() }
-    }.getOrDefault(emptyList())
-}
-
-private fun addMemoryItem(prefs: SharedPreferences, item: String) {
-    val clean = item.trim()
-    if (clean.isBlank()) return
-    val current = loadMemories(prefs).toMutableList()
-    if (current.none { it.equals(clean, ignoreCase = true) }) {
-        current.add(clean)
-        val trimmed = if (current.size > 60) current.takeLast(60) else current
-        val arr = JSONArray()
-        trimmed.forEach { arr.put(it) }
-        prefs.edit().putString("user_memories_json", arr.toString()).apply()
-    }
-}
-
-private fun removeMemoryItem(prefs: SharedPreferences, item: String) {
-    val current = loadMemories(prefs).filterNot { it == item }
-    val arr = JSONArray()
-    current.forEach { arr.put(it) }
-    prefs.edit().putString("user_memories_json", arr.toString()).apply()
-}
-
-private fun isMemoryRecallQuery(lower: String): Boolean {
-    val patterns = listOf(
-        "یاد ہے", "یادداشت", "میری پسند", "میری ناپسند", "میرے بارے میں",
-        "meri pasand", "meri napasand", "mere bare mein", "kya yaad hai",
-        "what do you know about me", "my likes", "my dislikes", "remember about me"
-    )
-    return patterns.any { lower.contains(it) }
-}
-
-private fun extractAndSavePersonalMemory(prefs: SharedPreferences, raw: String): String? {
-    val text = raw.trim()
-    if (text.length < 4 || text.endsWith("?") || text.endsWith("؟")) return null
-    val lower = text.lowercase(Locale.ROOT)
-    if (isMemoryRecallQuery(lower)) return null
-
-    val nameMatch = Regex("""(?:میرا نام|mera naam|my name is)\s+([a-zA-Z\u0600-\u06FF\s]{2,28})""", RegexOption.IGNORE_CASE).find(text)
-    if (nameMatch != null) {
-        val detectedName = nameMatch.groupValues[1].replace(Regex("""(ہے|hai|is)$""", RegexOption.IGNORE_CASE), "").trim()
-        if (detectedName.length in 2..25) {
-            prefs.edit().putString("user_name", detectedName).apply()
-        }
-    }
-
-    val personalTriggers = listOf(
-        "پسند", "ناپسند", "اچھا لگتا", "اچھی لگتی", "اچھے لگتے", "برا لگتا", "بری لگتی",
-        "نفرت", "شوق", "عادت", "میرا نام", "میرا کام", "میرا پیشہ", "میری عمر", "میں رہتا", "میں رہتی",
-        "یاد رکھنا", "یاد رکھو", "یاد رکھیں",
-        "pasand", "napasand", "acha lagta", "achi lagti", "bura lagta", "nafrat", "shauq", "aadat",
-        "mera naam", "mera kaam", "yaad rakhna", "yaad rakho",
-        "i like", "i love", "i hate", "i dislike", "my favorite", "my favourite", "remember that", "my name is", "i am a ", "i work as"
-    )
-
-    return if (personalTriggers.any { lower.contains(it) }) {
-        addMemoryItem(prefs, text)
-        text
-    } else null
-}
-
-private fun looksLikeDeviceCommand(q: String): Boolean {
-    val s = q.lowercase()
-    return listOf("alarm", "الارم", "wifi", "وائی فائی", "bluetooth", "بلوٹوتھ", "call", "کال", "whatsapp", "واٹس ایپ", "sms", "میسج", "youtube", "calculator").any { s.contains(it) }
-}
-
-private suspend fun askAI(
-    apiKey: String,
-    prompt: String,
-    aiName: String,
-    userName: String,
-    memories: List<String>,
-    recentChat: List<ChatMessage>
-): String = withContext(Dispatchers.IO) {
-    try {
-        val client = OkHttpClient.Builder().callTimeout(35, TimeUnit.SECONDS).build()
-        val memoryBlock = if (memories.isEmpty()) {
-            "No personal likes/dislikes saved yet."
-        } else {
-            "Saved facts, likes, dislikes & habits of this user:\n- " + memories.joinToString("\n- ")
-        }
-        val systemPrompt = """
-            You are $aiName, a warm, polite, intelligent female personal assistant speaking natural Urdu and English.
-            The user's name is ${userName.ifBlank { "not provided" }}.
-            $memoryBlock
-            Use feminine Urdu grammar for yourself (e.g., میں کر رہی ہوں، میں بتاتی ہوں).
-            Always remember and naturally apply the user's saved likes and dislikes.
-            Reply in the same script/language the user used (Urdu script, Roman Urdu, or English). Keep replies concise and natural for voice conversation.
-        """.trimIndent()
-
-        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", systemPrompt))
-        recentChat.forEach { msg ->
-            messages.put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", msg.text))
-        }
-        messages.put(JSONObject().put("role", "user").put("content", prompt))
-
-        val body = JSONObject().put("model", "gpt-4o-mini").put("messages", messages).toString()
-            .toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder().url("https://openai.com")
-            .header("Authorization", "Bearer $apiKey").post(body).build()
-        client.newCall(request).execute().use { response ->
-            val data = JSONObject(response.body?.string().orEmpty())
-            if (!response.isSuccessful) "AI سروس میں مسئلہ ہے (${response.code})۔ براہ کرم Settings میں API Key چیک کریں۔"
-            else data.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-        }
-    } catch (e: Exception) {
-        "انٹرنیٹ یا AI سے رابطہ نہیں ہو سکا: ${e.localizedMessage ?: "network error"}"
-    }
-}
+                    Text("Prefer Offline Speech Input", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("
