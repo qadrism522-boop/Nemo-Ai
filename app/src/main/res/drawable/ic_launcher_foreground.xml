@@ -5,10 +5,11 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
     <path
         android:pathData="M54,23 A31,31 0 1,1 53.9,23 Z"
-        android:strokeWidth="2.5"
-        android:fillColor="#1400E5FF">
+        android:strokeWidth="2.8"
+        android:fillColor="#1A00E5FF">
         <aapt:attr name="android:strokeColor">
             <gradient
                 android:startX="24"
@@ -21,6 +22,7 @@
             </gradient>
         </aapt:attr>
     </path>
+
     <path
         android:pathData="M39,68 L39,40 L45,40 L63,60 L63,40 L69,40 L69,68 L63,68 L45,48 L45,68 Z">
         <aapt:attr name="android:fillColor">
@@ -36,6 +38,7 @@
             </gradient>
         </aapt:attr>
     </path>
+
     <path
         android:pathData="M73,31 L74.5,34.5 L78,36 L74.5,37.5 L73,41 L71.5,37.5 L68,36 L71.5,34.5 Z"
         android:fillColor="#00E5FF" />
